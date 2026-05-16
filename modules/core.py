@@ -16,12 +16,33 @@ try:
     HAS_TORCH = True
 except ImportError:
     HAS_TORCH = False
-import onnxruntime
+def _redirect_stderr_to_devnull():
+    devnull = os.open(os.devnull, os.O_WRONLY)
+    saved = os.dup(2)
+    os.dup2(devnull, 2)
+    os.close(devnull)
+    return saved
+
+def _restore_stderr(saved_fd):
+    os.dup2(saved_fd, 2)
+    os.close(saved_fd)
+
+# onnxruntime and TensorFlow both register CUDA plugin factories (cuDNN, cuBLAS,
+# cuFFT) on import. The second registration always logs "already registered" to
+# stderr via absl's pre-init path, before any env var filter takes effect. The
+# fd-level redirect below silences that noise without affecting real errors
+# (which surface as Python exceptions anyway).
+_saved_stderr = _redirect_stderr_to_devnull()
 try:
-    import tensorflow
-    HAS_TENSORFLOW = True
-except ImportError:
-    HAS_TENSORFLOW = False
+    import onnxruntime
+    try:
+        import tensorflow
+        HAS_TENSORFLOW = True
+    except ImportError:
+        HAS_TENSORFLOW = False
+finally:
+    _restore_stderr(_saved_stderr)
+del _redirect_stderr_to_devnull, _restore_stderr, _saved_stderr
 
 import modules.globals
 import modules.metadata
