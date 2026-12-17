@@ -89,6 +89,12 @@ PREVIEW_MAX_HEIGHT = 700
 PREVIEW_MAX_WIDTH = 1200
 PREVIEW_DEFAULT_WIDTH = 640
 PREVIEW_DEFAULT_HEIGHT = 360
+# Live capture is processed at the camera's real resolution. The preview
+# window is smaller; the swap itself is not done on a 360p frame.
+LIVE_CAPTURE_WIDTH = 1280
+LIVE_CAPTURE_HEIGHT = 720
+LIVE_PREVIEW_WIDTH = 960
+LIVE_PREVIEW_HEIGHT = 540
 
 POPUP_WIDTH = 750
 POPUP_HEIGHT = 810
@@ -392,6 +398,16 @@ def check_and_ignore_nsfw(target, destroy: Optional[Callable] = None) -> bool:
 
 
 # ─── camera enumeration (unchanged from tk version) ──────────────────────
+
+
+def _preferred_camera_index(names: List[str]) -> int:
+    """Prefer a physical webcam over virtual cameras (Camo, OBS, DroidCam)."""
+    virtual_markers = ("camo", "obs", "virtual", "droidcam", "manycam", "snap camera")
+    for i, name in enumerate(names):
+        low = name.lower()
+        if not any(marker in low for marker in virtual_markers):
+            return i
+    return 0
 
 
 def get_available_cameras() -> Tuple[List[int], List[str]]:
@@ -706,6 +722,7 @@ class MainWindow(QMainWindow):
             cam_ok = False
         else:
             self.cb_camera.addItems(self._camera_names)
+            self.cb_camera.setCurrentIndex(_preferred_camera_index(self._camera_names))
             cam_ok = True
         self.cb_camera.setToolTip(_("Select which camera to use for live mode"))
         layout.addWidget(self.cb_camera, 1)
@@ -861,6 +878,16 @@ class MainWindow(QMainWindow):
         if _MAPPER is not None and _MAPPER.isVisible():
             update_status("Please complete pop-up or close it.")
             return
+        # Start processes a target file. With no file selected, the click
+        # used to return silently. A source face plus a camera means the
+        # user wants the live preview.
+        if not is_image(modules.globals.target_path) and not is_video(modules.globals.target_path):
+            if self.cb_camera.isEnabled():
+                update_status("No target file selected. Starting the camera.")
+                self._on_live()
+            else:
+                update_status("Select a target image or video first.")
+            return
         if modules.globals.map_faces:
             modules.globals.source_target_map = []
             if is_image(modules.globals.target_path):
@@ -891,6 +918,7 @@ class MainWindow(QMainWindow):
                 "Videos (*.mp4 *.mkv)",
             )
         else:
+            update_status("Select a target image or video first. Press Live to use the camera.")
             return
         if path:
             modules.globals.output_path = path
@@ -917,18 +945,30 @@ class MainWindow(QMainWindow):
             update_status("Source x Target Mapper is already open.")
             _LIVE_MAPPER.raise_()
             return
-        if not modules.globals.map_faces:
-            if modules.globals.source_path is None:
-                update_status("Please select a source image first")
-                return
-            from modules.face_analyser import get_face_analyser
-            from modules.processors.frame.face_swapper import get_face_swapper
-            get_face_analyser()
-            get_face_swapper()
-            _open_webcam_preview(camera_index)
-        else:
-            modules.globals.source_target_map = []
-            _open_live_mapper_dialog(camera_index, modules.globals.source_target_map)
+        try:
+            if not modules.globals.map_faces:
+                if modules.globals.source_path is None:
+                    update_status("Please select a source image first")
+                    return
+                update_status("Loading face models...")
+                if _APP is not None:
+                    _APP.processEvents()
+                from modules.face_analyser import get_face_analyser
+                from modules.processors.frame.face_swapper import get_face_swapper
+                get_face_analyser()
+                if get_face_swapper() is None:
+                    update_status("Face swapper model failed to load. Check the log.")
+                    return
+                update_status("Opening camera...")
+                if _APP is not None:
+                    _APP.processEvents()
+                _open_webcam_preview(camera_index)
+            else:
+                modules.globals.source_target_map = []
+                _open_live_mapper_dialog(camera_index, modules.globals.source_target_map)
+        except Exception as exc:
+            update_status(f"Live failed: {exc}")
+            print(f"[live] {exc}", flush=True)
 
     def closeEvent(self, event):
         # Treat OS-level close as Destroy click
@@ -1001,6 +1041,20 @@ class PreviewWindow(QWidget):
 # ─── webcam preview window ───────────────────────────────────────────────
 
 
+def _disable_enhancer_by_name(fp_name: str) -> None:
+    """Turn off the fp_ui flag for an enhancer that failed to load its model."""
+    mapping = {
+        "DLC.FACE-ENHANCER": "face_enhancer",
+        "DLC.FACE-ENHANCER-GPEN256": "face_enhancer_gpen256",
+        "DLC.FACE-ENHANCER-GPEN512": "face_enhancer_gpen512",
+    }
+    key = mapping.get(fp_name)
+    if key and modules.globals.fp_ui.get(key):
+        modules.globals.fp_ui[key] = False
+        print(f"[{fp_name}] Disabled (model unavailable). "
+              "Download the model file or select None in the enhancer dropdown.")
+
+
 class _CaptureWorker(QThread):
     """Reads frames from the camera into a bounded queue. Drops on overflow."""
 
@@ -1048,9 +1102,12 @@ class _ProcessingWorker(QThread):
         frame_count = 0
         fps = 0.0
         det_count = 0
+        missed_detections = 0
         cached_target_face = None
         cached_many_faces = None
-        det_interval = max(1, round(self._fps * 0.08))
+        # Re-detect every frame. Reusing landmarks from several frames ago
+        # leaves the swapped face behind when the head moves.
+        det_interval = 1
 
         while not self._stop.is_set():
             try:
@@ -1073,11 +1130,25 @@ class _ProcessingWorker(QThread):
                 det_count += 1
                 if det_count % det_interval == 0:
                     if modules.globals.many_faces:
-                        cached_target_face = None
-                        cached_many_faces = detect_many_faces_fast(temp_frame)
+                        detected_many = detect_many_faces_fast(temp_frame)
+                        if detected_many:
+                            cached_many_faces = detected_many
+                            cached_target_face = None
+                            missed_detections = 0
+                        else:
+                            missed_detections += 1
+                            if missed_detections > 2:
+                                cached_many_faces = None
                     else:
-                        cached_target_face = detect_one_face_fast(temp_frame)
-                        cached_many_faces = None
+                        detected = detect_one_face_fast(temp_frame)
+                        if detected is not None:
+                            cached_target_face = detected
+                            cached_many_faces = None
+                            missed_detections = 0
+                        else:
+                            missed_detections += 1
+                            if missed_detections > 2:
+                                cached_target_face = None
 
                 cached_faces = None
                 if cached_many_faces:
@@ -1086,54 +1157,66 @@ class _ProcessingWorker(QThread):
                     cached_faces = [cached_target_face]
 
                 for fp in frame_processors:
-                    if fp.NAME == "DLC.FACE-ENHANCER":
-                        if modules.globals.fp_ui["face_enhancer"]:
-                            temp_frame = fp.process_frame(
-                                None, temp_frame, detected_faces=cached_faces
-                            )
-                    elif fp.NAME == "DLC.FACE-ENHANCER-GPEN256":
-                        if modules.globals.fp_ui.get("face_enhancer_gpen256", False):
-                            temp_frame = fp.process_frame(
-                                None, temp_frame, detected_faces=cached_faces
-                            )
-                    elif fp.NAME == "DLC.FACE-ENHANCER-GPEN512":
-                        if modules.globals.fp_ui.get("face_enhancer_gpen512", False):
-                            temp_frame = fp.process_frame(
-                                None, temp_frame, detected_faces=cached_faces
-                            )
-                    elif fp.NAME == "DLC.FACE-SWAPPER":
-                        swapped_bboxes = []
-                        if modules.globals.many_faces and cached_many_faces:
-                            result = temp_frame.copy()
-                            for t_face in cached_many_faces:
-                                result = fp.swap_face(source_image, t_face, result)
-                                if hasattr(t_face, "bbox") and t_face.bbox is not None:
-                                    swapped_bboxes.append(t_face.bbox.astype(int))
-                            temp_frame = result
-                        elif cached_target_face is not None:
-                            temp_frame = fp.swap_face(
-                                source_image, cached_target_face, temp_frame
-                            )
-                            if (
-                                hasattr(cached_target_face, "bbox")
-                                and cached_target_face.bbox is not None
-                            ):
-                                swapped_bboxes.append(cached_target_face.bbox.astype(int))
-                        temp_frame = fp.apply_post_processing(temp_frame, swapped_bboxes)
-                    else:
-                        temp_frame = fp.process_frame(source_image, temp_frame)
+                    try:
+                        if fp.NAME == "DLC.FACE-ENHANCER":
+                            if modules.globals.fp_ui["face_enhancer"]:
+                                temp_frame = fp.process_frame(
+                                    None, temp_frame, detected_faces=cached_faces
+                                )
+                        elif fp.NAME == "DLC.FACE-ENHANCER-GPEN256":
+                            if modules.globals.fp_ui.get("face_enhancer_gpen256", False):
+                                temp_frame = fp.process_frame(
+                                    None, temp_frame, detected_faces=cached_faces
+                                )
+                        elif fp.NAME == "DLC.FACE-ENHANCER-GPEN512":
+                            if modules.globals.fp_ui.get("face_enhancer_gpen512", False):
+                                temp_frame = fp.process_frame(
+                                    None, temp_frame, detected_faces=cached_faces
+                                )
+                        elif fp.NAME == "DLC.FACE-SWAPPER":
+                            swapped_bboxes = []
+                            if modules.globals.many_faces and cached_many_faces:
+                                result = temp_frame.copy()
+                                for t_face in cached_many_faces:
+                                    result = fp.swap_face(source_image, t_face, result)
+                                    if hasattr(t_face, "bbox") and t_face.bbox is not None:
+                                        swapped_bboxes.append(t_face.bbox.astype(int))
+                                temp_frame = result
+                            elif cached_target_face is not None:
+                                temp_frame = fp.swap_face(
+                                    source_image, cached_target_face, temp_frame
+                                )
+                                if (
+                                    hasattr(cached_target_face, "bbox")
+                                    and cached_target_face.bbox is not None
+                                ):
+                                    swapped_bboxes.append(cached_target_face.bbox.astype(int))
+                            temp_frame = fp.apply_post_processing(temp_frame, swapped_bboxes)
+                        else:
+                            temp_frame = fp.process_frame(source_image, temp_frame)
+                    except FileNotFoundError as e:
+                        print(f"[{fp.NAME}] Model not found, disabling: {e}")
+                        _disable_enhancer_by_name(fp.NAME)
+                    except Exception as e:
+                        print(f"[{fp.NAME}] Frame processing error (skipped): {e}")
             else:
                 modules.globals.target_path = None
                 for fp in frame_processors:
-                    if fp.NAME == "DLC.FACE-ENHANCER":
-                        if modules.globals.fp_ui["face_enhancer"]:
+                    try:
+                        if fp.NAME == "DLC.FACE-ENHANCER":
+                            if modules.globals.fp_ui["face_enhancer"]:
+                                temp_frame = fp.process_frame_v2(temp_frame)
+                        elif fp.NAME in ("DLC.FACE-ENHANCER-GPEN256", "DLC.FACE-ENHANCER-GPEN512"):
+                            fp_key = fp.NAME.split(".")[-1].lower().replace("-", "_")
+                            if modules.globals.fp_ui.get(fp_key, False):
+                                temp_frame = fp.process_frame_v2(temp_frame)
+                        else:
                             temp_frame = fp.process_frame_v2(temp_frame)
-                    elif fp.NAME in ("DLC.FACE-ENHANCER-GPEN256", "DLC.FACE-ENHANCER-GPEN512"):
-                        fp_key = fp.NAME.split(".")[-1].lower().replace("-", "_")
-                        if modules.globals.fp_ui.get(fp_key, False):
-                            temp_frame = fp.process_frame_v2(temp_frame)
-                    else:
-                        temp_frame = fp.process_frame_v2(temp_frame)
+                    except FileNotFoundError as e:
+                        print(f"[{fp.NAME}] Model not found, disabling: {e}")
+                        _disable_enhancer_by_name(fp.NAME)
+                    except Exception as e:
+                        print(f"[{fp.NAME}] Frame processing error (skipped): {e}")
 
             current_time = time.time()
             frame_count += 1
@@ -1165,7 +1248,8 @@ class WebcamPreviewWindow(QWidget):
     def __init__(self, camera_index: int):
         super().__init__()
         self.setWindowTitle("Live Preview")
-        self.resize(PREVIEW_DEFAULT_WIDTH, PREVIEW_DEFAULT_HEIGHT)
+        self.setWindowFlags(self.windowFlags() | Qt.WindowType.WindowStaysOnTopHint)
+        self.resize(LIVE_PREVIEW_WIDTH, LIVE_PREVIEW_HEIGHT)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         self._image_label = QLabel()
@@ -1174,7 +1258,7 @@ class WebcamPreviewWindow(QWidget):
         layout.addWidget(self._image_label, 1)
 
         self._cap = VideoCapturer(camera_index)
-        if not self._cap.start(PREVIEW_DEFAULT_WIDTH, PREVIEW_DEFAULT_HEIGHT, 60):
+        if not self._cap.start(LIVE_CAPTURE_WIDTH, LIVE_CAPTURE_HEIGHT, 30):
             update_status("Failed to start camera")
             QTimer.singleShot(0, self.close)
             return
@@ -1216,12 +1300,16 @@ class WebcamPreviewWindow(QWidget):
         self._image_label.setPixmap(_bgr_to_qpixmap(bgr_frame))
 
     def closeEvent(self, event) -> None:
-        self._stop_event.set()
+        if hasattr(self, '_stop_event'):
+            self._stop_event.set()
         try:
             self._timer.stop()
         except Exception:
             pass
-        for worker in (self._capture_worker, self._processing_worker):
+        for worker in (getattr(self, '_capture_worker', None),
+                       getattr(self, '_processing_worker', None)):
+            if worker is None:
+                continue
             try:
                 worker.wait(2000)
             except Exception:
@@ -1242,6 +1330,8 @@ def _open_webcam_preview(camera_index: int) -> None:
         _WEBCAM_PREVIEW.close()
     _WEBCAM_PREVIEW = WebcamPreviewWindow(camera_index)
     _WEBCAM_PREVIEW.show()
+    _WEBCAM_PREVIEW.raise_()
+    _WEBCAM_PREVIEW.activateWindow()
 
 
 # ─── mapper dialogs (image/video + live) ────────────────────────────────

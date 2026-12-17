@@ -30,6 +30,12 @@ map_faces: bool = False          # Use source_target_map or simple_map for speci
 poisson_blend: bool = False      # Enable Poisson Blending for smoother face swaps
 color_correction: bool = False   # Enable color correction (implementation specific)
 nsfw_filter: bool = False
+sd_prompt: str = "A high quality portrait of a person"
+sd_profile: str = "inference"  # inference | mid_memory_fine_tuning
+sd_model_id: str = "runwayml/stable-diffusion-v1-5"
+sd_num_inference_steps: int = 25
+sd_strength: float = 0.6
+sd_guidance_scale: float = 7.5
 
 # Video Output Options
 video_encoder: str | None = None

@@ -14,4 +14,12 @@ tensorflow>=2.15.0; sys_platform != 'darwin'
 tensorflow>=2.15.0; sys_platform == 'darwin' and python_version < '3.13'
 opennsfw2==0.10.2
 protobuf==4.25.1
+torch>=2.1.0
+diffusers>=0.26.3
+transformers>=4.40.0
+accelerate>=0.24.0
+safetensors>=0.3.0
+xformers>=0.0.20; sys_platform == 'win32'
+mediapipe>=1.5.0
+requests>=2.31.0
 pygrabber; sys_platform == 'win32'

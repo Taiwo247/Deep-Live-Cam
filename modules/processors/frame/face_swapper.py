@@ -287,6 +287,33 @@ def _cuda_graph_swap_inference(blob: np.ndarray, latent: np.ndarray) -> np.ndarr
         return cg['io_binding'].get_outputs()[0].numpy()
 
 
+def _match_face_color(fake: np.ndarray, target: np.ndarray, alpha: np.ndarray) -> np.ndarray:
+    """Match the swapped face to the camera face without flattening skin detail.
+
+    Hue (A/B) follows the webcam. Lightness only shifts partway, so pores
+    and shading from the swap survive.
+    """
+    mask = alpha > 32
+    if int(mask.sum()) < 64:
+        return fake
+    fake_lab = cv2.cvtColor(fake, cv2.COLOR_BGR2LAB).astype(np.float32)
+    target_lab = cv2.cvtColor(target, cv2.COLOR_BGR2LAB).astype(np.float32)
+    # L stays mostly with the swap; A and B take the camera's skin color.
+    lightness_blend = (0.35, 0.9, 0.9)
+    for channel, blend in enumerate(lightness_blend):
+        src = fake_lab[:, :, channel][mask]
+        dst = target_lab[:, :, channel][mask]
+        src_mean = float(src.mean())
+        dst_mean = float(dst.mean())
+        src_std = float(src.std()) or 1.0
+        dst_std = float(dst.std()) or 1.0
+        scale = ((1.0 - blend) * src_std + blend * dst_std) / src_std
+        shifted = (fake_lab[:, :, channel] - src_mean) * scale
+        fake_lab[:, :, channel] = shifted + ((1.0 - blend) * src_mean + blend * dst_mean)
+    fake_lab = np.clip(fake_lab, 0, 255).astype(np.uint8)
+    return cv2.cvtColor(fake_lab, cv2.COLOR_LAB2BGR)
+
+
 def _fast_paste_back(target_img: Frame, bgr_fake: np.ndarray, aimg: np.ndarray, M: np.ndarray) -> Frame:
     """Paste bgr_fake back onto target_img via the inverse affine of M.
 
@@ -326,10 +353,16 @@ def _fast_paste_back(target_img: Frame, bgr_fake: np.ndarray, aimg: np.ndarray, 
     crop_w, crop_h = x2p - x1p, y2p - y1p
 
     soft_alpha = _get_soft_alpha(face_h)
-    bgr_fake_crop = cv2.warpAffine(bgr_fake, IM_crop, (crop_w, crop_h), borderMode=cv2.BORDER_REPLICATE)
+    bgr_fake_crop = cv2.warpAffine(
+        bgr_fake, IM_crop, (crop_w, crop_h),
+        flags=cv2.INTER_CUBIC, borderMode=cv2.BORDER_REFLECT_101,
+    )
     alpha_crop = cv2.warpAffine(soft_alpha, IM_crop, (crop_w, crop_h), borderValue=0)
 
     target_crop = target_img[y1p:y2p, x1p:x2p]
+    # Pull the swapped face toward the webcam's skin tone and lighting so it
+    # sits in the shot instead of looking like a flat pasted illustration.
+    bgr_fake_crop = _match_face_color(bgr_fake_crop, target_crop, alpha_crop)
 
     if _HAS_TORCH_CUDA:
         # Scale alpha to [0, 1] on device — cheaper to upload uint8 than float.

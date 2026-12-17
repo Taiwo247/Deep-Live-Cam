@@ -42,14 +42,16 @@ FFHQ_TEMPLATE_512 = np.array(
 )
 
 
+GFPGAN_MODEL = "GFPGANv1.4.onnx"
+GFPGAN_URL = "https://huggingface.co/hacksider/deep-live-cam/resolve/main/GFPGANv1.4.onnx"
+
+
 def pre_check() -> bool:
-    model_path = os.path.join(models_dir, "gfpgan-1024.onnx")
+    from modules.utilities import conditional_download
+    conditional_download(models_dir, [GFPGAN_URL])
+    model_path = os.path.join(models_dir, GFPGAN_MODEL)
     if not os.path.exists(model_path):
-        update_status(
-            f"GFPGAN ONNX model not found at {model_path}. "
-            "Please place gfpgan-1024.onnx in the models folder.",
-            NAME,
-        )
+        update_status(f"GFPGAN model not found at {model_path}.", NAME)
         return False
     return True
 
@@ -72,7 +74,7 @@ def get_face_enhancer() -> onnxruntime.InferenceSession:
 
     with THREAD_LOCK:
         if FACE_ENHANCER is None:
-            model_path = os.path.join(models_dir, "gfpgan-1024.onnx")
+            model_path = os.path.join(models_dir, GFPGAN_MODEL)
 
             if not os.path.exists(model_path):
                 raise FileNotFoundError(

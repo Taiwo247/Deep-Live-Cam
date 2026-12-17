@@ -16,6 +16,8 @@ from pathlib import Path
 FACE_ANALYSER = None
 FACE_ANALYSER_LOCK = threading.Lock()
 
+# 640 is the resolution the landmark detector was trained at. 320 misses
+# the eyes and jaw, so the swap sits off the face.
 DET_SIZE = (640, 640)
 
 
@@ -172,7 +174,11 @@ def detect_one_face_fast(frame: Frame) -> Any:
     bboxes, kpss = fa.det_model.detect(frame, max_num=0, metric='default')
     if bboxes.shape[0] == 0:
         return None
-    idx = int(bboxes[:, 0].argmin())
+    # The person in front of the camera is the largest face, not the
+    # leftmost one. Leftmost selection sticks the swap to a background face.
+    widths = bboxes[:, 2] - bboxes[:, 0]
+    heights = bboxes[:, 3] - bboxes[:, 1]
+    idx = int((widths * heights).argmax())
     return Face(bbox=bboxes[idx, :4], kps=kpss[idx], det_score=bboxes[idx, 4])
 
 

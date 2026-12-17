@@ -64,7 +64,15 @@ def parse_args() -> None:
     program.add_argument('-s', '--source', help='select an source image', dest='source_path')
     program.add_argument('-t', '--target', help='select an target image or video', dest='target_path')
     program.add_argument('-o', '--output', help='select output file or directory', dest='output_path')
-    program.add_argument('--frame-processor', help='pipeline of frame processors', dest='frame_processor', default=['face_swapper'], choices=['face_swapper', 'face_enhancer', 'face_enhancer_gpen256', 'face_enhancer_gpen512'], nargs='+')
+    program.add_argument('--frame-processor', help='pipeline of frame processors', dest='frame_processor', default=['face_swapper'], choices=['face_swapper', 'face_enhancer', 'face_enhancer_gpen256', 'face_enhancer_gpen512', 'stable_diffusion', 'stable_diffusion_api'], nargs='+')
+    program.add_argument('--sd-prompt', help='Stable Diffusion prompt', dest='sd_prompt', default='A high quality portrait of a person', type=str)
+    program.add_argument('--sd-model-id', help='Stable Diffusion model or local path', dest='sd_model_id', default='runwayml/stable-diffusion-v1-5', type=str)
+    program.add_argument('--sd-profile', help='Stable Diffusion memory profile', dest='sd_profile', default='inference', choices=['inference', 'mid_memory_fine_tuning'])
+    program.add_argument('--sd-strength', help='Stable Diffusion img2img strength', dest='sd_strength', type=float, default=0.6)
+    program.add_argument('--sd-steps', help='Stable Diffusion inference steps', dest='sd_num_inference_steps', type=int, default=25)
+    program.add_argument('--sd-guidance-scale', help='Stable Diffusion guidance scale', dest='sd_guidance_scale', type=float, default=7.5)
+    program.add_argument('--sd-api-url', help='Stable Diffusion API URL', dest='sd_api_url', default=None, type=str)
+    program.add_argument('--sd-api-token', help='Stable Diffusion API token', dest='sd_api_token', default=None, type=str)
     program.add_argument('--keep-fps', help='keep original fps', dest='keep_fps', action='store_true', default=False)
     program.add_argument('--keep-audio', help='keep original audio', dest='keep_audio', action='store_true', default=True)
     program.add_argument('--keep-frames', help='keep temporary frames', dest='keep_frames', action='store_true', default=False)
@@ -106,6 +114,14 @@ def parse_args() -> None:
     modules.globals.video_quality = args.video_quality
     modules.globals.live_mirror = args.live_mirror
     modules.globals.live_resizable = args.live_resizable
+    modules.globals.sd_prompt = args.sd_prompt
+    modules.globals.sd_model_id = args.sd_model_id
+    modules.globals.sd_profile = args.sd_profile
+    modules.globals.sd_strength = args.sd_strength
+    modules.globals.sd_num_inference_steps = args.sd_num_inference_steps
+    modules.globals.sd_guidance_scale = args.sd_guidance_scale
+    modules.globals.sd_api_url = args.sd_api_url
+    modules.globals.sd_api_token = args.sd_api_token
     modules.globals.max_memory = args.max_memory
     modules.globals.execution_providers = decode_execution_providers(args.execution_provider)
     modules.globals.execution_threads = args.execution_threads
@@ -219,7 +235,7 @@ def pre_check() -> bool:
 
 
 def update_status(message: str, scope: str = 'DLC.CORE') -> None:
-    print(f'[{scope}] {message}')
+    print(f'[{scope}] {message}', flush=True)
     if not modules.globals.headless:
         ui.update_status(message)
 

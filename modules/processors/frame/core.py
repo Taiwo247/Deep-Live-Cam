@@ -26,7 +26,9 @@ ALLOWED_PROCESSORS = {
     'face_swapper',
     'face_enhancer',
     'face_enhancer_gpen256',
-    'face_enhancer_gpen512'
+    'face_enhancer_gpen512',
+    'stable_diffusion',
+    'stable_diffusion_api',
 }
 
 def load_frame_processor_module(frame_processor: str) -> Any:
